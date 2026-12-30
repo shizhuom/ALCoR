@@ -1,0 +1,19 @@
+ALCoR
+Attention Locates, Context Refines in Pathology Visual Grounding
+
+This source distribution adapts the PCRP implementation by Liang Peng,
+Chenxiao Li, Shaohua Dong, Bohan Tan, Zhipeng Zhang and Xingping Dong.
+PCRP builds on TransVG, TransCP, PathVG and DETR. The Apache License 2.0
+text distributed with PCRP is reproduced in LICENSE. Existing copyright
+notices are retained in the corresponding files.
+
+The adapted code includes visual and text encoders, prototype learning,
+visual-word fusion, REG decoders, transforms and bounding box operations.
+ALCoR adds the attention-based localization readout, detached C3 context
+refinement and a unified training, evaluation and prediction interface.
+
+DETR components
+Copyright (c) Facebook, Inc. and its affiliates. All Rights Reserved.
+
+Data, pretrained models and third-party Python packages are separately
+distributed by their respective providers.
