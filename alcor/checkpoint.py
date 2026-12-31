@@ -7,6 +7,9 @@ import torch
 
 from .config import Config
 
+# Checkpoints written before token refinement store only these settings.
+REQUIRED = {"attention_layers", "vwf", "refinement"}
+
 
 def save(path, model, epoch, **extra):
     path = Path(path)
@@ -26,6 +29,7 @@ def load(path):
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict) or payload.get("format") != "alcor-v1":
         raise ValueError("Expected an ALCoR checkpoint containing model settings")
-    if set(payload["config"]) != set(Config.__dataclass_fields__):
+    names = set(payload["config"])
+    if not REQUIRED <= names <= set(Config.__dataclass_fields__):
         raise ValueError("Incomplete or unsupported ALCoR configuration")
     return Config(**payload["config"]), payload

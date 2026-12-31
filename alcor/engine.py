@@ -48,6 +48,8 @@ def train_epoch(net, model, dl, opts, device, gen, epoch, rank, world, path):
     net.train()
     dl.sampler.set_epoch(epoch - 1)
     amp = device.type == "cuda"
+    token = model.config.refinement == "token"
+    extra = "gate" if token else "jitter_fraction"
     # The reference schedule starts a fresh scaler each epoch.
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     totals = torch.zeros(4, dtype=torch.float64, device=device)
@@ -78,7 +80,7 @@ def train_epoch(net, model, dl, opts, device, gen, epoch, rank, world, path):
         totals[1] += terms["stage1"].detach()
         if model.stage2 is not None:
             totals[2] += terms["stage2"].detach()
-            totals[3] += out["jitter"].float().mean()
+            totals[3] += out["gate" if token else "jitter"].float().mean()
         if rank == 0 and (step == 1 or step % 10 == 0 or step == len(dl)):
             log(
                 f"epoch {epoch} batch {step}/{len(dl)} loss {loss.item():.6f} lr {opts[0].param_groups[-1]['lr']:.2g} skipped {skipped}",
@@ -93,7 +95,7 @@ def train_epoch(net, model, dl, opts, device, gen, epoch, rank, world, path):
         dist.all_reduce(totals)
     values = (totals / (world * len(dl))).tolist()
     keys = (
-        ["auxiliary", "stage1", "stage2", "jitter_fraction"]
+        ["auxiliary", "stage1", "stage2", extra]
         if model.stage2 is not None
         else ["auxiliary", "stage1"]
     )
@@ -131,10 +133,11 @@ def metrics(samples, threshold):
 def evaluate(model, tests, device, world):
     model.eval()
     stages = ["stage1"] if model.stage2 is None else ["stage1", "stage2"]
+    token = model.config.refinement == "token"
     report = {name: {} for name in stages}
     samples = {}
     for split, dl in tests.items():
-        chunks = []
+        chunks, traces = [], []
         for batch in dl:
             inputs, t = to_device(batch, device)
             with torch.autocast(device.type, enabled=device.type == "cuda"):
@@ -142,6 +145,8 @@ def evaluate(model, tests, device, world):
             coords = [t["orig_bbox"].double()]
             coords.extend(pixels(out["pred_boxes_" + name][:, 0], t) for name in stages)
             chunks.append(torch.stack(coords, 1))
+            if token:
+                traces.append(torch.cat([out["gate"], out["region"]], 1).double())
         rows = gather_rows(torch.cat(chunks), len(dl.dataset), world)
         if not torch.isfinite(rows).all():
             raise FloatingPointError(f"Non-finite predictions on {split}")
@@ -150,6 +155,13 @@ def evaluate(model, tests, device, world):
         }
         for stage, values in metrics(samples[split], THRESHOLDS[split]).items():
             report[stage][split] = values
+        if token:
+            # Mean gate value and number of region cells at each update step.
+            trace = gather_rows(torch.cat(traces), len(dl.dataset), world).mean(0)
+            gate, cells = trace.chunk(2)
+            report["stage2"][split].update(
+                gate=gate.tolist(), region_cells=cells.tolist()
+            )
     for row in report.values():
         row["joint"] = (row["testA"]["acc"] + row["testB"]["acc"]) / 2
         row["mean_iou"] = (row["testA"]["miou"] + row["testB"]["miou"]) / 2

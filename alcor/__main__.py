@@ -94,8 +94,21 @@ def parser():
     )
     opts.add_argument(
         "--refinement",
-        choices=("context", "inside", "none"),
-        help="Expanded RoI (default), inside-only auxiliary head, or no head",
+        choices=("token", "context", "inside", "none"),
+        help="Gated REG updates, expanded RoI (default), inside-only auxiliary head, or no head",
+    )
+    opts.add_argument(
+        "--steps", type=int, help="REG updates for --refinement token (default 2)"
+    )
+    opts.add_argument(
+        "--region-threshold",
+        type=float,
+        help="Fraction of the attention peak that enters the region (default 0.5)",
+    )
+    opts.add_argument(
+        "--region-dilation",
+        type=int,
+        help="Cells added around the region (default 1), 0 keeps the target only",
     )
     for cmd in (evaluate, predict):
         cmd.add_argument(
@@ -174,7 +187,7 @@ def main():
     else:
         model.load_state_dict(payload.pop("model"), strict=True)
     model.to(device)
-    if model.stage2 is not None and args.device == "cuda":
+    if hasattr(model.stage2, "vision") and args.device == "cuda":
         model.stage2.vision.to(memory_format=torch.channels_last)
     if args.command == "predict":
         from .data import Prepare, pixels, to_device

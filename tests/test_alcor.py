@@ -17,6 +17,7 @@ from alcor.data import pixels
 from alcor.engine import metrics
 from alcor.model import ALCoR, losses
 from alcor.refinement import RefinementHead, correct, online_boxes
+from alcor.token_update import TokenRefiner, attention_region
 from alcor.transforms import RandomHorizontalFlip
 
 
@@ -82,6 +83,40 @@ class Settings(unittest.TestCase):
             with self.assertRaises(ValueError):
                 load(path)
 
+    def test_checkpoint_without_token_settings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "old.pt"
+            config = dict(attention_layers=(4, 5, 6), vwf=True, refinement="context")
+            torch.save(dict(format="alcor-v1", config=config, epoch=143), path)
+            self.assertEqual(load(path)[0], Config())
+            del config["vwf"]
+            torch.save(dict(format="alcor-v1", config=config, epoch=143), path)
+            with self.assertRaises(ValueError):
+                load(path)
+
+    def test_token_settings(self):
+        opt = architecture(self.parse("--refinement", "token"))
+        self.assertEqual(
+            (opt.steps, opt.region_threshold, opt.region_dilation), (2, 0.5, 1)
+        )
+        self.assertEqual(opt.final, "stage2")
+        opt = architecture(
+            self.parse(
+                *"--refinement token --steps 3 --region-threshold 0.3 --region-dilation 0".split()
+            )
+        )
+        self.assertEqual(
+            (opt.steps, opt.region_threshold, opt.region_dilation), (3, 0.3, 0)
+        )
+        for bad in (
+            dict(refinement="token", attention_layers=()),
+            dict(steps=0),
+            dict(region_threshold=0.0),
+            dict(region_dilation=-1),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                Config(**bad)
+
 
 class Readout(unittest.TestCase):
     def test_per_layer_normalization_and_mask(self):
@@ -134,6 +169,97 @@ class Readout(unittest.TestCase):
             model.eval()
             with self.assertRaises(ValueError):
                 model(None, None, gt=box)
+
+    def test_attention_region(self):
+        prob = torch.zeros(1, 25)
+        prob[0, 12], prob[0, 13], prob[0, 0], prob[0, 24] = 0.4, 0.2, 0.1, 5.0
+        valid = torch.ones(1, 25, dtype=torch.bool)
+        valid[0, 24] = False  # The padded cell must neither set the peak nor enter.
+        valid[0, 8] = False
+        core = attention_region(prob, valid, 5, 5, 0.5, 0)
+        self.assertEqual(core.nonzero()[:, 1].tolist(), [12, 13])
+        wide = attention_region(prob, valid, 5, 5, 0.5, 1)
+        self.assertEqual(
+            wide.nonzero()[:, 1].tolist(), [6, 7, 9, 11, 12, 13, 14, 16, 17, 18, 19]
+        )
+
+    def token_inputs(self):
+        torch.manual_seed(0)
+        valid = torch.ones(2, 36, dtype=torch.bool)
+        valid[1, 30:] = False
+        prob = torch.rand(2, 36).masked_fill(~valid, 0)
+        return dict(
+            reg=torch.randn(2, 256, requires_grad=True),
+            prob=(prob / prob.sum(-1, keepdim=True)).requires_grad_(),
+            image=torch.randn(2, 36, 256, requires_grad=True),
+            position=torch.randn(36, 256, requires_grad=True),
+            valid=valid,
+            h=6,
+            w=6,
+        )
+
+    def test_token_update_starts_from_previous_map(self):
+        state = self.token_inputs()
+        history, gate, region = TokenRefiner(steps=2)(**state)
+        self.assertEqual((len(history), gate.shape, region.shape), (2, (2, 2), (2, 2)))
+        for _, prob in history:
+            torch.testing.assert_close(prob, state["prob"].detach())
+        torch.testing.assert_close(gate, torch.full((2, 2), 0.0179862))
+
+    def test_token_update_learns_and_moves_the_map(self):
+        state = self.token_inputs()
+        head = TokenRefiner(steps=2)
+        for update in head.updates:
+            nn.init.normal_(update.query.weight, std=0.1)
+        history, _, _ = head(**state)
+        prob = history[-1][1]
+        torch.testing.assert_close(prob.sum(-1), torch.ones(2))
+        self.assertEqual(prob[1, 30:].abs().sum().item(), 0)
+        self.assertGreater((prob - state["prob"]).abs().max().item(), 1e-4)
+        # Each map is a fixed prior for the next step, so every step needs its own loss.
+        sum(
+            (p * torch.randn(2, 36)).sum() + (r * torch.randn(2, 256)).sum()
+            for r, p in history
+        ).backward()
+        for name in ("reg", "image", "position"):
+            self.assertGreater(state[name].grad.abs().sum().item(), 0)
+        self.assertIsNone(state["prob"].grad)
+        for name, param in head.named_parameters():
+            with self.subTest(name=name):
+                self.assertGreater(param.grad.abs().sum().item(), 0)
+
+    def test_token_loss_averages_steps(self):
+        gt = torch.tensor([[0.5, 0.5, 0.2, 0.3], [0.4, 0.4, 0.2, 0.2]])
+        off = gt + torch.tensor([0.1, 0.0, 0.0, 0.0])
+        single = dict(pred_boxes_stage1=gt[:, None], pred_boxes_auxiliary=gt[:, None])
+        single["pred_boxes_stage2"] = off[:, None]
+        steps = dict(single, pred_boxes_steps=torch.stack([gt, off], 1))
+        half, _ = losses(steps, gt)
+        full, _ = losses(single, gt)
+        torch.testing.assert_close(half["stage2"], full["stage2"] / 2)
+
+    def test_full_model_with_token_updates(self):
+        model = ALCoR(Config(refinement="token"))
+        n = 2
+        mask = torch.zeros(n, 768, 768, dtype=torch.bool)
+        mask[1, 600:] = True
+        text = []
+        for _ in range(4):
+            keep = (torch.arange(128) < 20).long().expand(n, -1)
+            text += [torch.randint(1, 1000, (n, 128)) * keep, keep]
+        gt = torch.tensor([[0.5, 0.5, 0.2, 0.3], [0.4, 0.4, 0.2, 0.2]])
+        image = torch.randn(n, 3, 768, 768)
+        out = model(image, mask, *text, gt=gt)
+        self.assertEqual(out["pred_boxes_steps"].shape, (n, 2, 4))
+        terms, total = losses(out, gt)
+        self.assertEqual(set(terms), {"stage1", "auxiliary", "stage2"})
+        total.backward()
+        for name, param in model.stage2.named_parameters():
+            self.assertIsNotNone(param.grad, name)
+        model.eval()
+        with torch.no_grad():
+            out = model(image, mask, *text)
+        torch.testing.assert_close(out["pred_boxes"], out["pred_boxes_stage2"])
 
     def test_flip_knowledge_and_expression(self):
         target = dict(

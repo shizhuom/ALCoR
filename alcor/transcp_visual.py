@@ -44,6 +44,7 @@ class BboxRegression(nn.Module):
         h,
         w,
         reg_attn_layer=None,
+        return_tokens=False,
     ):
         bs = img_feat.shape[1]
         tokens = self.layer(
@@ -65,7 +66,10 @@ class BboxRegression(nn.Module):
         if reg_attn_layer is None:
             return self.norm(result)[0]
         (hidden, rows) = result
-        return (self.norm(hidden)[0], rows)
+        hidden = self.norm(hidden)
+        if return_tokens:
+            return (hidden[0], rows, hidden[1:])
+        return (hidden[0], rows)
 
 
 class VisualDenstanglingPrototype(nn.Module):
